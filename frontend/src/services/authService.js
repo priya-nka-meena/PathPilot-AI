@@ -9,7 +9,7 @@ const authService = {
 
   async login({ email, password }) {
     const res = await api.post('/auth/login/', { email, password });
-    // store tokens in localStorage (MVP)
+    // store tokens in localStorage
     if (res.data?.access) {
       localStorage.setItem('access', res.data.access);
     }
@@ -22,9 +22,14 @@ const authService = {
   async logout() {
     const refresh = localStorage.getItem('refresh');
     if (!refresh) return;
-    await api.post('/auth/logout/', { refresh });
-    localStorage.removeItem('access');
-    localStorage.removeItem('refresh');
+    try {
+      await api.post('/auth/logout/', { refresh });
+    } catch (err) {
+      console.error('Logout API call failed:', err);
+    } finally {
+      localStorage.removeItem('access');
+      localStorage.removeItem('refresh');
+    }
   },
 
   getAccessToken() {

@@ -1,9 +1,16 @@
 import os
 from pathlib import Path
 from datetime import timedelta
+from dotenv import load_dotenv
 
-# Base directory
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Load .env from backend directory
+env_path = BASE_DIR / ".env"
+load_dotenv(env_path)
+print(f"Loading .env from: {env_path}")
+print(f"ENV file exists: {env_path.exists()}")
+print(f"GEMINI_API_KEY loaded: {bool(os.getenv('GEMINI_API_KEY'))}")
 
 # SECRET_KEY: read from environment (do not hardcode in production)
 SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', 'change-me-in-production')

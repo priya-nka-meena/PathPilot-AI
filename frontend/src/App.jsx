@@ -4,6 +4,7 @@ import LoginPage from "./pages/LoginPage";
 import RegisterPage from "./pages/RegisterPage";
 import ProfileSetupPage from "./pages/ProfileSetupPage";
 import DashboardRoute from "./pages/DashboardRoute";
+import AIChatPage from "./pages/AIChatPage";
 import ComingSoon from "./pages/ComingSoon";
 import ProtectedRoute from "./components/auth/ProtectedRoute";
 import PublicRoute from "./components/auth/PublicRoute";
@@ -20,7 +21,7 @@ function App() {
 
         {/* Dashboard and sub-pages */}
         <Route path="/dashboard" element={<ProtectedRoute><DashboardRoute /></ProtectedRoute>} />
-        <Route path="/dashboard/ai" element={<ComingSoon title="AI Career Advisor - Coming Soon" />} />
+        <Route path="/dashboard/ai" element={<ProtectedRoute><AIChatPage /></ProtectedRoute>} />
         <Route path="/dashboard/jobs" element={<ComingSoon title="Live Jobs - Coming Soon" />} />
         <Route path="/dashboard/recommendations" element={<ComingSoon title="Recommendations - Coming Soon" />} />
         <Route path="/dashboard/resume" element={<ComingSoon title="Resume Analysis - Coming Soon" />} />
