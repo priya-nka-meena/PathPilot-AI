@@ -11,6 +11,8 @@ load_dotenv(env_path)
 print(f"Loading .env from: {env_path}")
 print(f"ENV file exists: {env_path.exists()}")
 print(f"GEMINI_API_KEY loaded: {bool(os.getenv('GEMINI_API_KEY'))}")
+print(f"ADZUNA_APP_ID loaded: {bool(os.getenv('ADZUNA_APP_ID'))}")
+print(f"ADZUNA_APP_KEY loaded: {bool(os.getenv('ADZUNA_APP_KEY'))}")
 
 # SECRET_KEY: read from environment (do not hardcode in production)
 SECRET_KEY = os.environ.get('DJANGO_SECRET_KEY', 'change-me-in-production')
@@ -75,30 +77,24 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'core.wsgi.application'
 ASGI_APPLICATION = 'core.asgi.application'
-
-# Database configuration: prefer DATABASE_URL, fall back to sqlite for local dev
+# Database configuration
 DATABASE_URL = os.environ.get('DATABASE_URL')
+
 if DATABASE_URL:
-    # Use dj-database-url if available, otherwise minimal parse
-    try:
-        import dj_database_url
+    from urllib.parse import urlparse, unquote
 
-        DATABASES = {'default': dj_database_url.parse(DATABASE_URL, conn_max_age=600)}
-    except Exception:
-        # naive parsing for postgres URL of form: postgres://user:pass@host:port/dbname
-        from urllib.parse import urlparse
+    url = urlparse(DATABASE_URL)
 
-        url = urlparse(DATABASE_URL)
-        DATABASES = {
-            'default': {
-                'ENGINE': 'django.db.backends.postgresql',
-                'NAME': url.path[1:],
-                'USER': url.username,
-                'PASSWORD': url.password,
-                'HOST': url.hostname,
-                'PORT': url.port or '',
-            }
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': url.path[1:],
+            'USER': unquote(url.username or ''),
+            'PASSWORD': unquote(url.password or ''),
+            'HOST': url.hostname,
+            'PORT': url.port or '',
         }
+    }
 else:
     DATABASES = {
         'default': {
