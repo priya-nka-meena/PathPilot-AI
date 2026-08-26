@@ -1,5 +1,5 @@
 from typing import Dict, Any, Optional
-from .llm_service import llm_service
+from .llm_service import llm_service, QuotaExceededError
 from .job_retriever import job_retriever
 from .context_builder import context_builder
 from .prompt_builder import prompt_builder
@@ -79,21 +79,42 @@ class ChatService:
             # Generate AI response
             logger.info("Generating AI response")
 
-            ai_response = llm_service.generate_chat_response(
-                messages=prompt_data['messages'],
-                system_prompt=prompt_data['system_prompt']
-            )
+            try:
+                ai_response = llm_service.generate_chat_response(
+                    messages=prompt_data['messages'],
+                    system_prompt=prompt_data['system_prompt']
+                )
 
-            logger.info("AI response generated successfully")
+                logger.info("AI response generated successfully")
 
-            # Save AI response
-            Message.objects.create(
-                conversation=conversation,
-                role='assistant',
-                content=ai_response
-            )
+                # Save AI response
+                Message.objects.create(
+                    conversation=conversation,
+                    role='assistant',
+                    content=ai_response
+                )
 
-            logger.info("AI response saved")
+                logger.info("AI response saved")
+
+            except QuotaExceededError as e:
+                logger.warning(f"AI quota exceeded: {str(e)}")
+
+                # Use a controlled fallback response
+                ai_response = (
+                    "I apologize, but the AI service is currently experiencing "
+                    "high demand and quota limits. Your job data has been retrieved "
+                    "successfully, but I'm unable to generate a personalized response "
+                    "at this moment. Please try again in a few minutes."
+                )
+
+                # Save the fallback response
+                Message.objects.create(
+                    conversation=conversation,
+                    role='assistant',
+                    content=ai_response
+                )
+
+                logger.info("Fallback response saved due to quota limit")
 
             # Update conversation title if first message
             if conversation.messages.count() == 2:
@@ -193,27 +214,45 @@ class ChatService:
                 user_context
             )
 
-            # Use user's preferred city by default.
-            # Explicit locations in the message will be improved
-            # separately in the job retriever/search logic.
-            location = user_context.get(
-                'preferences',
-                {}
-            ).get('preferred_city')
+            # Extract location from user message, fallback to profile
+            message_location = self._extract_location_from_message(
+                user_message
+            )
+
+            if message_location:
+                location = message_location
+                logger.info(
+                    f"Using location from message: {location}"
+                )
+            else:
+                location = user_context.get(
+                    'preferences',
+                    {}
+                ).get('preferred_city')
+                logger.info(
+                    f"Using location from profile: {location}"
+                )
 
             search_profile = {
                 **user_context,
                 'preferred_city': location
             }
 
+            # Detect source preference
+            source_preference = self._detect_source_preference(
+                user_message
+            )
+
             logger.info(
                 f"Job search -> query: {search_query}, "
-                f"location: {location}"
+                f"location: {location}, "
+                f"source: {source_preference or 'both'}"
             )
 
             return job_retriever.get_relevant_jobs(
                 user_profile=search_profile,
-                query=search_query
+                query=search_query,
+                source_preference=source_preference
             )
 
         return None
@@ -243,6 +282,127 @@ class ChatService:
             return skills[0]
 
         return "software engineer"
+
+    def _detect_source_preference(
+        self,
+        user_message: str
+    ) -> Optional[str]:
+        """
+        Detect if user wants live-only or dataset-only job sources.
+
+        Args:
+            user_message: The user's message
+
+        Returns:
+            'live', 'dataset', or None (for both sources)
+        """
+        message_lower = user_message.lower()
+
+        # Live-only keywords
+        live_keywords = [
+            'current', 'live', 'now', 'today', 'currently',
+            'live job', 'live listing', 'live openings', 'currently hiring',
+            'live only', 'current openings', 'current listings'
+        ]
+
+        # Dataset-only keywords
+        dataset_keywords = [
+            'dataset', 'database', 'historical', 'archive',
+            'from our dataset', 'from the dataset', 'from job dataset',
+            'from database', 'historical data', 'archive data'
+        ]
+
+        # Check for comparison keywords (indicates both sources)
+        comparison_keywords = ['compare', 'versus', 'vs', 'against', 'with']
+
+        # Check if both live and dataset keywords are present (comparison request)
+        has_live = any(keyword in message_lower for keyword in live_keywords)
+        has_dataset = any(keyword in message_lower for keyword in dataset_keywords)
+        has_comparison = any(keyword in message_lower for keyword in comparison_keywords)
+
+        if has_live and has_dataset:
+            logger.info("Comparison request detected - using both sources")
+            return None
+
+        if has_live and has_comparison:
+            logger.info("Comparison request detected - using both sources")
+            return None
+
+        # Check for live-only indicators
+        if has_live and not has_dataset:
+            logger.info("Live-only source preference detected")
+            return 'live'
+
+        # Check for dataset-only indicators
+        if has_dataset and not has_live:
+            logger.info("Dataset-only source preference detected")
+            return 'dataset'
+
+        # Default: both sources
+        return None
+
+    def _extract_location_from_message(
+        self,
+        user_message: str
+    ) -> Optional[str]:
+        """
+        Extract location from user message using pattern matching.
+        Looks for patterns like "in [location]", "at [location]", etc.
+
+        Args:
+            user_message: The user's message
+
+        Returns:
+            Extracted location or None if not found
+        """
+        import re
+
+        # Check if user explicitly wants dataset (not live jobs)
+        dataset_keywords = ['dataset', 'database', 'historical', 'archive']
+        if any(keyword in user_message.lower() for keyword in dataset_keywords):
+            logger.info("Dataset-specific query detected, skipping location extraction")
+            return None
+
+        # Common patterns for location extraction
+        # Pattern: "in [location]", "at [location]", "from [location]"
+        # Also handles "near [location]", "around [location]"
+        patterns = [
+            r'\bin\s+([A-Z][a-zA-Z\s]+)(?:\s+|$|,|\.|!|\?)',
+            r'\bat\s+([A-Z][a-zA-Z\s]+)(?:\s+|$|,|\.|!|\?)',
+            r'\bfrom\s+([A-Z][a-zA-Z\s]+)(?:\s+|$|,|\.|!|\?)',
+            r'\bnear\s+([A-Z][a-zA-Z\s]+)(?:\s+|$|,|\.|!|\?)',
+            r'\baround\s+([A-Z][a-zA-Z\s]+)(?:\s+|$|,|\.|!|\?)',
+        ]
+
+        for pattern in patterns:
+            match = re.search(pattern, user_message, re.IGNORECASE)
+            if match:
+                location = match.group(1).strip()
+                # Clean up the location (remove trailing punctuation, extra spaces)
+                location = re.sub(r'[,.!?]$', '', location).strip()
+                # Capitalize first letter of each word
+                location = ' '.join(word.capitalize() for word in location.split())
+
+                # Filter out common non-location words and phrases
+                excluded_words = [
+                    'the', 'a', 'an', 'our', 'my', 'this', 'that',
+                    'area', 'region', 'place', 'spot', 'location',
+                    'job', 'dataset', 'database', 'historical', 'archive'
+                ]
+                excluded_phrases = [
+                    'the job dataset', 'job dataset', 'our dataset',
+                    'the database', 'job database', 'our database',
+                    'historical data', 'archive data'
+                ]
+
+                location_lower = location.lower()
+                if (location_lower not in excluded_words and
+                    location_lower not in [p.lower() for p in excluded_phrases] and
+                    len(location) > 2):
+                    logger.info(f"Extracted location from message: {location}")
+                    return location
+
+        return None
 
     def get_conversation_history(
         self,

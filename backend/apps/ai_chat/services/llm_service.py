@@ -6,6 +6,11 @@ from google import genai
 logger = logging.getLogger(__name__)
 
 
+class QuotaExceededError(Exception):
+    """Custom exception for Gemini quota/rate limit errors."""
+    pass
+
+
 class LLMService:
     def __init__(self):
         self.client = None
@@ -47,15 +52,24 @@ class LLMService:
                 f"{prompt}"
             )
 
-        response = self.client.models.generate_content(
-            model=self.model_name,
-            contents=full_prompt
-        )
+        try:
+            response = self.client.models.generate_content(
+                model=self.model_name,
+                contents=full_prompt
+            )
 
-        if not response.text:
-            raise RuntimeError("Gemini returned an empty response.")
+            if not response.text:
+                raise RuntimeError("Gemini returned an empty response.")
 
-        return response.text
+            return response.text
+
+        except Exception as e:
+            error_str = str(e)
+            # Check for quota/rate limit errors
+            if '429' in error_str or 'RESOURCE_EXHAUSTED' in error_str or 'quota' in error_str.lower():
+                logger.error(f"Gemini quota exceeded: {error_str}")
+                raise QuotaExceededError("AI provider quota temporarily exhausted. Please try again later.")
+            raise
 
     def generate_chat_response(
         self,
@@ -83,15 +97,24 @@ class LLMService:
 
         full_prompt = "\n\n".join(prompt_parts)
 
-        response = self.client.models.generate_content(
-            model=self.model_name,
-            contents=full_prompt
-        )
+        try:
+            response = self.client.models.generate_content(
+                model=self.model_name,
+                contents=full_prompt
+            )
 
-        if not response.text:
-            raise RuntimeError("Gemini returned an empty response.")
+            if not response.text:
+                raise RuntimeError("Gemini returned an empty response.")
 
-        return response.text
+            return response.text
+
+        except Exception as e:
+            error_str = str(e)
+            # Check for quota/rate limit errors
+            if '429' in error_str or 'RESOURCE_EXHAUSTED' in error_str or 'quota' in error_str.lower():
+                logger.error(f"Gemini quota exceeded: {error_str}")
+                raise QuotaExceededError("AI provider quota temporarily exhausted. Please try again later.")
+            raise
 
 
 llm_service = LLMService()
