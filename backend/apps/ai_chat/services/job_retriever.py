@@ -158,7 +158,8 @@ class JobRetriever:
         self, 
         user_profile: Dict[str, Any], 
         query: str,
-        limit: int = 10
+        limit: int = 10,
+        source_preference: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Get relevant jobs combining PostgreSQL dataset and live jobs.
@@ -167,6 +168,7 @@ class JobRetriever:
             user_profile: User's profile data
             query: User's search query
             limit: Total number of jobs to return
+            source_preference: 'live', 'dataset', 'both', or None (default: both)
             
         Returns:
             Dictionary with 'dataset_jobs' and 'live_jobs'
@@ -178,19 +180,37 @@ class JobRetriever:
         if user_profile.get('job_type'):
             filters['job_type'] = user_profile['job_type']
         
-        # Search PostgreSQL dataset
-        dataset_jobs = self.search_postgres_jobs(
-            query=query,
-            limit=limit - 5,  # Reserve space for live jobs
-            filters=filters
-        )
+        dataset_jobs = []
+        live_jobs = []
         
-        # Search live jobs
-        live_jobs = self.search_live_jobs(
-            query=query,
-            location=user_profile.get('preferred_city'),
-            limit=5
-        )
+        # Search based on source preference
+        if source_preference == 'dataset':
+            logger.info("Dataset-only request detected")
+            dataset_jobs = self.search_postgres_jobs(
+                query=query,
+                limit=limit,
+                filters=filters
+            )
+        elif source_preference == 'live':
+            logger.info("Live-only request detected")
+            live_jobs = self.search_live_jobs(
+                query=query,
+                location=user_profile.get('preferred_city'),
+                limit=limit
+            )
+        else:
+            # Default: both sources
+            logger.info("Both sources requested")
+            dataset_jobs = self.search_postgres_jobs(
+                query=query,
+                limit=limit - 5,  # Reserve space for live jobs
+                filters=filters
+            )
+            live_jobs = self.search_live_jobs(
+                query=query,
+                location=user_profile.get('preferred_city'),
+                limit=5
+            )
         
         result = {
             'dataset_jobs': dataset_jobs,
