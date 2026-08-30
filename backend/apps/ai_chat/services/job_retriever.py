@@ -175,8 +175,10 @@ class JobRetriever:
         """
         # Extract filters from user profile
         filters = {}
-        if user_profile.get('preferred_city'):
-            filters['location'] = user_profile['preferred_city']
+        preferred_city = user_profile.get('preferred_city')
+        
+        if preferred_city:
+            filters['location'] = preferred_city
         if user_profile.get('job_type'):
             filters['job_type'] = user_profile['job_type']
         
@@ -195,7 +197,7 @@ class JobRetriever:
             logger.info("Live-only request detected")
             live_jobs = self.search_live_jobs(
                 query=query,
-                location=user_profile.get('preferred_city'),
+                location=preferred_city,
                 limit=limit
             )
         else:

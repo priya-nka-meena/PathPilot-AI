@@ -25,6 +25,15 @@ class ResponseFormatter:
         Returns:
             Formatted response dictionary
         """
+        # DEBUG: Log job_data received
+        logger.info(f"DEBUG response_formatter.format_chat_response - JOB DATA TYPE: {type(job_data)}")
+        logger.info(f"DEBUG response_formatter.format_chat_response - JOB DATA: {job_data}")
+        if isinstance(job_data, dict):
+            live_count = len(job_data.get('live_jobs', []))
+            dataset_count = len(job_data.get('dataset_jobs', []))
+            logger.info(f"DEBUG response_formatter.format_chat_response - LIVE JOBS COUNT: {live_count}")
+            logger.info(f"DEBUG response_formatter.format_chat_response - DATASET JOBS COUNT: {dataset_count}")
+        
         try:
             logger.info(f"Formatting AI response of length: {len(ai_response)}")
             sources = self._extract_sources(job_data)
