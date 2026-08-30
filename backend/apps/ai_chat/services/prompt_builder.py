@@ -1,4 +1,7 @@
 from typing import Dict, Any, List, Optional
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 class PromptBuilder:
@@ -56,6 +59,15 @@ Guidelines:
         Returns:
             Dictionary with system prompt and messages
         """
+        # DEBUG: Log job_data received
+        logger.info(f"DEBUG prompt_builder.build_chat_prompt - JOB DATA TYPE: {type(job_data)}")
+        logger.info(f"DEBUG prompt_builder.build_chat_prompt - JOB DATA: {job_data}")
+        if isinstance(job_data, dict):
+            live_count = len(job_data.get('live_jobs', []))
+            dataset_count = len(job_data.get('dataset_jobs', []))
+            logger.info(f"DEBUG prompt_builder.build_chat_prompt - LIVE JOBS COUNT: {live_count}")
+            logger.info(f"DEBUG prompt_builder.build_chat_prompt - DATASET JOBS COUNT: {dataset_count}")
+        
         system_prompt = self.build_system_prompt()
         
         # Add user context to system prompt
