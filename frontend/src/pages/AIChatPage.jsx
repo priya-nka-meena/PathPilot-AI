@@ -61,7 +61,13 @@ export default function AIChatPage() {
       const response = await aiChatService.sendMessage(message, activeConversationId);
 
       // Add AI response to UI
-      const aiMessage = { role: 'assistant', content: response.response, timestamp: new Date().toISOString() };
+      const aiMessage = {
+        role: 'assistant',
+        content: response.response,
+        jobs: response.jobs || [],
+        sources: response.sources || [],
+        timestamp: new Date().toISOString(),
+      };
       setMessages((prev) => [...prev, aiMessage]);
 
       // Update conversation ID if new conversation

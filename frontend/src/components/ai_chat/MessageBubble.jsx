@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
 import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
 import { Copy, Check } from 'lucide-react';
+import JobResults from './JobResults';
 
 export default function MessageBubble({ message, onCopy }) {
   const isUser = message.role === 'user';
@@ -62,6 +63,9 @@ export default function MessageBubble({ message, onCopy }) {
             {message.content}
           </ReactMarkdown>
         </div>
+        {!isUser && message.jobs?.length > 0 && (
+          <JobResults jobs={message.jobs} />
+        )}
         <div className={`text-xs mt-2 ${isUser ? 'text-indigo-200' : 'text-slate-400'}`}>
           {new Date(message.timestamp).toLocaleTimeString()}
         </div>

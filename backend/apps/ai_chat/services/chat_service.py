@@ -1,695 +1,497 @@
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, Tuple
 import json
+import re
+import logging
+
 from .llm_service import llm_service, QuotaExceededError
 from .job_retriever import job_retriever
 from .context_builder import context_builder
 from .prompt_builder import prompt_builder
 from .response_formatter import response_formatter
 from apps.ai_chat.models import Conversation, Message
-import logging
 
 logger = logging.getLogger(__name__)
 
 
 class ChatService:
-    """
-    Main orchestrator service for AI chat functionality.
-    Coordinates all other services to provide a complete chat experience.
-    """
+    """Orchestrates AI chat: intent extraction → validated retrieval → grounded response."""
+
+    JOB_KEYWORDS = [
+        'job', 'jobs', 'career', 'position', 'role', 'opening', 'hiring',
+        'company', 'salary', 'opportunity', 'apply', 'internship', 'intern',
+        'vacancy', 'vacancies',
+    ]
+
+    LIVE_KEYWORDS = [
+        'current', 'live', 'now', 'today', 'currently', 'live job',
+        'live listing', 'live openings', 'currently hiring', 'live only',
+        'current openings', 'current listings',
+    ]
+
+    DATASET_KEYWORDS = [
+        'dataset', 'database', 'historical', 'archive', 'from our dataset',
+        'from the dataset', 'from job dataset', 'from database',
+        'historical data', 'archive data',
+    ]
+
+    NEGATION_DATASET_PATTERNS = [
+        'do not use the dataset', "don't use the dataset", 'do not use dataset',
+        "don't use dataset", 'without the dataset', 'without dataset',
+        'exclude the dataset', 'exclude dataset', 'not use the dataset',
+        'not use dataset', 'no dataset', 'skip the dataset', 'skip dataset',
+        'exclude historical', 'without historical', 'do not use historical',
+    ]
+
+    NEGATION_LIVE_PATTERNS = [
+        'do not use live', "don't use live", 'without live', 'exclude live',
+        'not use live', 'no live jobs', 'skip live', 'without adzuna',
+        'do not use adzuna', "don't use adzuna",
+    ]
+
+    COMPARISON_KEYWORDS = ['compare', 'versus', 'vs', 'against']
 
     def process_message(
         self,
         user,
         user_message: str,
-        conversation_id: Optional[int] = None
+        conversation_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-
         try:
-            logger.info(
-                f"Processing message for user: {user.email}, "
-                f"conversation_id: {conversation_id}"
-            )
-
-            # Get or create conversation
             if conversation_id:
-                logger.info(f"Using existing conversation: {conversation_id}")
-                conversation = Conversation.objects.get(
-                    id=conversation_id,
-                    user=user
-                )
+                conversation = Conversation.objects.get(id=conversation_id, user=user)
             else:
-                logger.info("Creating new conversation")
-                conversation = self._create_conversation(
-                    user,
-                    user_message
-                )
+                conversation = self._create_conversation(user, user_message)
 
-            # Save user message
             Message.objects.create(
                 conversation=conversation,
                 role='user',
-                content=user_message
+                content=user_message,
             )
 
-            logger.info("User message saved")
-
-            # Build user context
             user_context = context_builder.build_user_context(user)
+            conversation_history = context_builder.build_conversation_context(conversation)
 
-            # Get conversation history
-            conversation_history = (
-                context_builder.build_conversation_context(
-                    conversation
-                )
-            )
+            job_data, search_intent = self._determine_job_needs(user_message, user_context)
 
-            # Determine if job search is needed
-            job_data = self._determine_job_needs(
-                user_message,
-                user_context
-            )
-            
-            # DEBUG: Log job_data after _determine_job_needs
-            logger.info(f"DEBUG process_message - JOB DATA TYPE: {type(job_data)}")
-            logger.info(f"DEBUG process_message - JOB DATA: {job_data}")
-            if isinstance(job_data, dict):
-                live_count = len(job_data.get('live_jobs', []))
-                dataset_count = len(job_data.get('dataset_jobs', []))
-                logger.info(f"DEBUG process_message - LIVE JOBS COUNT: {live_count}")
-                logger.info(f"DEBUG process_message - DATASET JOBS COUNT: {dataset_count}")
-
-            # Build prompt
             prompt_data = prompt_builder.build_chat_prompt(
                 user_message=user_message,
                 user_context=user_context,
                 conversation_history=conversation_history,
-                job_data=job_data
+                job_data=job_data,
+                search_intent=search_intent,
             )
 
-            # Generate AI response
-            logger.info("Generating AI response")
+            ai_response = self._generate_ai_response(
+                prompt_data=prompt_data,
+                job_data=job_data,
+            )
 
-            try:
-                ai_response = llm_service.generate_chat_response(
-                    messages=prompt_data['messages'],
-                    system_prompt=prompt_data['system_prompt']
-                )
+            Message.objects.create(
+                conversation=conversation,
+                role='assistant',
+                content=ai_response,
+            )
 
-                logger.info("AI response generated successfully")
-
-                # Save AI response
-                Message.objects.create(
-                    conversation=conversation,
-                    role='assistant',
-                    content=ai_response
-                )
-
-                logger.info("AI response saved")
-
-            except QuotaExceededError as e:
-                logger.warning(f"AI quota exceeded: {str(e)}")
-
-                # Build fallback response with actual job data
-                ai_response = (
-                    "I apologize, but the AI service is currently experiencing "
-                    "high demand and quota limits. I'm unable to generate a personalized "
-                    "explanation at this moment, but I've successfully retrieved the job listings for you.\n\n"
-                )
-
-                # Add job listings if available
-                if job_data:
-                    live_jobs = job_data.get('live_jobs', [])
-                    dataset_jobs = job_data.get('dataset_jobs', [])
-
-                    if live_jobs:
-                        ai_response += "**Live Job Listings:**\n\n"
-                        for job in live_jobs[:10]:
-                            ai_response += f"- **{job.get('title', 'N/A')}** | {job.get('company', 'N/A')} | {job.get('location', 'N/A')} | Live\n"
-                        ai_response += "\n"
-
-                    if dataset_jobs:
-                        ai_response += "**Dataset Job Listings:**\n\n"
-                        for job in dataset_jobs[:10]:
-                            ai_response += f"- **{job.get('job_title', 'N/A')}** | {job.get('company', 'N/A')} | {job.get('job_location', 'N/A')} | Dataset\n"
-                        ai_response += "\n"
-
-                    if not live_jobs and not dataset_jobs:
-                        ai_response += "No jobs were found matching your criteria.\n\n"
-
-                    ai_response += "Please try again in a few minutes for a detailed AI analysis."
-                else:
-                    ai_response += "Please try again in a few minutes."
-
-                # Save the fallback response
-                Message.objects.create(
-                    conversation=conversation,
-                    role='assistant',
-                    content=ai_response
-                )
-
-                logger.info("Fallback response with job data saved due to quota limit")
-
-            # Update conversation title if first message
             if conversation.messages.count() == 2:
-                conversation.title = self._generate_conversation_title(
-                    user_message
-                )
+                conversation.title = self._generate_conversation_title(user_message)
                 conversation.save()
 
-            # Format response
-            formatted_response = (
-                response_formatter.format_chat_response(
-                    ai_response=ai_response,
-                    job_data=job_data
-                )
+            formatted_response = response_formatter.format_chat_response(
+                ai_response=ai_response,
+                job_data=job_data,
+                search_intent=search_intent,
             )
 
             return {
                 'conversation_id': conversation.id,
                 'response': formatted_response['response'],
                 'sources': formatted_response['sources'],
-                'suggested_questions':
-                    formatted_response['suggested_questions'],
+                'suggested_questions': formatted_response['suggested_questions'],
+                'jobs': formatted_response['jobs'],
+                'search_intent': formatted_response.get('search_intent'),
             }
 
         except Exception as e:
-            logger.error(
-                f"Error processing message: {str(e)}"
-            )
-            raise Exception(
-                f"Failed to process message: {str(e)}"
-            )
+            logger.error("Error processing message: %s", str(e))
+            raise Exception(f"Failed to process message: {str(e)}")
 
-    def _create_conversation(
+    def _generate_ai_response(
         self,
-        user,
-        first_message: str
-    ) -> Conversation:
-
-        conversation = Conversation.objects.create(
-            user=user,
-            title=self._generate_conversation_title(first_message)
-        )
-
-        logger.info(
-            f"Created new conversation {conversation.id} "
-            f"for user: {user.email}"
-        )
-
-        return conversation
-
-    def _generate_conversation_title(
-        self,
-        message: str
+        prompt_data: Dict[str, Any],
+        job_data: Optional[Dict[str, Any]],
     ) -> str:
+        try:
+            return llm_service.generate_chat_response(
+                messages=prompt_data['messages'],
+                system_prompt=prompt_data['system_prompt'],
+            )
+        except (QuotaExceededError, Exception) as e:
+            logger.warning("AI response generation failed, using fallback: %s", str(e))
+            return self._build_fallback_response(job_data, reason=str(e))
 
+    def _build_fallback_response(
+        self,
+        job_data: Optional[Dict[str, Any]],
+        reason: str = '',
+    ) -> str:
+        structured_jobs = response_formatter.build_structured_jobs(job_data)
+
+        if not structured_jobs:
+            if job_data and job_data.get('source_preference') == 'live':
+                return (
+                    "AI explanation is temporarily unavailable, and I couldn't find "
+                    "matching live openings right now. Please try again shortly or "
+                    "broaden your search criteria."
+                )
+            if job_data and job_data.get('source_preference') == 'dataset':
+                return (
+                    "AI explanation is temporarily unavailable, and I couldn't find "
+                    "matching jobs in the historical dataset."
+                )
+            return (
+                "AI explanation is temporarily unavailable. "
+                "Please try again in a few minutes."
+            )
+
+        lines = [
+            "AI explanation is temporarily unavailable, but here are the jobs I retrieved:",
+            "",
+        ]
+
+        live_jobs = [j for j in structured_jobs if j.get('source') == 'live']
+        dataset_jobs = [j for j in structured_jobs if j.get('source') == 'dataset']
+
+        if live_jobs:
+            lines.append("**Current Live Openings (Adzuna):**")
+            lines.append("")
+            for job in live_jobs:
+                lines.append(
+                    f"- **{job.get('title', 'N/A')}** | {job.get('company', 'N/A')} | "
+                    f"{job.get('location', 'N/A')} | Source: Live (Adzuna)"
+                )
+            lines.append("")
+
+        if dataset_jobs:
+            lines.append("**Historical Dataset Jobs:**")
+            lines.append("")
+            for job in dataset_jobs:
+                lines.append(
+                    f"- **{job.get('title', 'N/A')}** | {job.get('company', 'N/A')} | "
+                    f"{job.get('location', 'N/A')} | Source: Historical Dataset"
+                )
+            lines.append("")
+
+        if reason and 'quota' in reason.lower():
+            lines.append("The AI service is temporarily rate-limited. The job listings above are real retrieved results.")
+
+        return "\n".join(lines)
+
+    def _create_conversation(self, user, first_message: str) -> Conversation:
+        return Conversation.objects.create(
+            user=user,
+            title=self._generate_conversation_title(first_message),
+        )
+
+    def _generate_conversation_title(self, message: str) -> str:
         title = message.strip()[:50]
-
         if len(message) > 50:
             title += "..."
-
         return title
-
-    def _extract_search_intent(self, user_message: str, user_context: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """
-        Use LLM to extract structured search intent from user message.
-        
-        Returns:
-            {
-                'intent': 'job_search',
-                'query': str or None,
-                'location': str or None,
-                'source': 'live' | 'dataset' | 'both' | None
-            }
-        """
-        prompt = f"""Extract job search intent from this user message.
-    
-User message: "{user_message}"
-
-Return ONLY valid JSON with this structure:
-{{
-    "intent": "job_search",
-    "query": "job title or role (or null if not specified)",
-    "location": "city name (or null if not specified)",
-    "source": "live" or "dataset" or "both" (or null if not specified)
-}}
-
-Rules:
-- If user says "live", "current", "now", "live job listings", "current openings" → source = "live"
-- If user says "dataset", "historical", "database", "archive" → source = "dataset"
-- If user says "compare", "versus", "vs" → source = "both"
-- If user negates a source (e.g., "do not use the dataset") → respect the negation
-- If no source specified → source = null
-- Extract the actual location name (e.g., "Bangalore", not "in Bangalore")
-- Extract the job role/skill (e.g., "software engineer")
-- Return ONLY JSON, no other text"""
-
-        try:
-            logger.info("Attempting LLM-based intent extraction")
-            response = llm_service.generate_response(prompt)
-            logger.info(f"LLM response: {response}")
-            
-            # Parse JSON from response
-            # Handle potential markdown code blocks
-            if '```json' in response:
-                response = response.split('```json')[1].split('```')[0].strip()
-            elif '```' in response:
-                response = response.split('```')[1].split('```')[0].strip()
-            
-            intent = json.loads(response)
-            logger.info(f"Parsed LLM intent: {intent}")
-            return intent
-            
-        except json.JSONDecodeError as e:
-            logger.warning(f"Failed to parse LLM JSON response: {e}")
-            return None
-        except (QuotaExceededError, Exception) as e:
-            logger.warning(f"LLM intent extraction failed: {e}")
-            return None
-
-    def _validate_search_intent(self, intent: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Validate and sanitize LLM-extracted intent.
-        
-        Returns validated intent or raises ValueError.
-        """
-        # Check intent type
-        if intent.get('intent') != 'job_search':
-            raise ValueError(f"Invalid intent: {intent.get('intent')}")
-        
-        # Validate source
-        valid_sources = ['live', 'dataset', 'both', None]
-        source = intent.get('source')
-        if source not in valid_sources:
-            logger.warning(f"Invalid source '{source}', defaulting to null")
-            source = None  # Default to both
-        
-        # Validate location (must be string if provided)
-        location = intent.get('location')
-        if location is not None and not isinstance(location, str):
-            logger.warning(f"Invalid location type, defaulting to null")
-            location = None
-        elif location is not None and len(location.strip()) == 0:
-            logger.warning(f"Empty location, defaulting to null")
-            location = None
-        
-        # Validate query (must be string if provided)
-        query = intent.get('query')
-        if query is not None and not isinstance(query, str):
-            logger.warning(f"Invalid query type, defaulting to null")
-            query = None
-        elif query is not None and len(query.strip()) == 0:
-            logger.warning(f"Empty query, defaulting to null")
-            query = None
-        
-        validated = {
-            'intent': 'job_search',
-            'query': query,
-            'location': location,
-            'source': source
-        }
-        logger.info(f"Validated intent: {validated}")
-        return validated
 
     def _determine_job_needs(
         self,
         user_message: str,
-        user_context: Dict[str, Any]
-    ) -> Optional[Dict[str, Any]]:
-
-        job_keywords = [
-            'job',
-            'jobs',
-            'career',
-            'position',
-            'role',
-            'opening',
-            'hiring',
-            'company',
-            'salary',
-            'opportunity',
-            'apply',
-            'internship',
-            'intern',
-            'vacancy',
-            'vacancies'
-        ]
-
+        user_context: Dict[str, Any],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
         message_lower = user_message.lower()
 
-        if any(
-            keyword in message_lower
-            for keyword in job_keywords
-        ):
-            logger.info("Job-related query detected")
+        if not any(keyword in message_lower for keyword in self.JOB_KEYWORDS):
+            return None, None
 
-            # NEW: Try LLM-based intent extraction first
-            search_intent = None
-            try:
-                search_intent = self._extract_search_intent(user_message, user_context)
-                if search_intent:
-                    search_intent = self._validate_search_intent(search_intent)
-                    logger.info(f"LLM extracted intent successfully: {search_intent}")
-            except (ValueError, Exception) as e:
-                logger.warning(f"Intent extraction/validation failed: {e}")
-                search_intent = None
+        search_intent = self._resolve_search_intent(user_message, user_context)
 
-            if search_intent:
-                # Use LLM-extracted values
-                query = search_intent.get('query')
-                location = search_intent.get('location') or user_context.get('preferences', {}).get('preferred_city')
-                source_preference = search_intent.get('source')
-                logger.info(f"Using LLM-extracted intent: query={query}, location={location}, source={source_preference}")
+        query = search_intent.get('query')
+        if not query:
+            query = self._extract_search_query(user_message, user_context)
+
+        location = self._resolve_location(user_message, user_context, search_intent)
+        source_preference = search_intent.get('source')
+
+        search_intent.update({
+            'query': query,
+            'location': location,
+            'source': source_preference or 'both',
+        })
+
+        search_profile = {
+            **user_context,
+            'preferred_city': location,
+        }
+
+        logger.info(
+            "Job search -> query=%s, location=%s, source=%s",
+            query,
+            location,
+            source_preference or 'both',
+        )
+
+        job_data = job_retriever.get_relevant_jobs(
+            user_profile=search_profile,
+            query=query,
+            source_preference=source_preference,
+        )
+        job_data['search_intent'] = search_intent
+
+        return job_data, search_intent
+
+    def _resolve_search_intent(
+        self,
+        user_message: str,
+        user_context: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        llm_intent = None
+        try:
+            llm_intent = self._extract_search_intent(user_message, user_context)
+            if llm_intent:
+                return self._validate_search_intent(llm_intent)
+        except (ValueError, Exception) as e:
+            logger.warning("LLM intent extraction/validation failed: %s", e)
+
+        return self._fallback_search_intent(user_message, user_context)
+
+    def _fallback_search_intent(
+        self,
+        user_message: str,
+        user_context: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        return {
+            'intent': 'job_search',
+            'query': self._extract_search_query(user_message, user_context),
+            'location': self._extract_location_from_message(user_message),
+            'source': self._detect_source_preference(user_message),
+        }
+
+    def _resolve_location(
+        self,
+        user_message: str,
+        user_context: Dict[str, Any],
+        search_intent: Dict[str, Any],
+    ) -> Optional[str]:
+        """Explicit user/LLM location overrides profile defaults."""
+        location = search_intent.get('location')
+        if location:
+            return location.strip()
+
+        message_location = self._extract_location_from_message(user_message)
+        if message_location:
+            return message_location
+
+        prefs = user_context.get('preferences', {})
+        basic = user_context.get('basic_info', {})
+        return prefs.get('preferred_city') or basic.get('location')
+
+    def _extract_search_intent(
+        self,
+        user_message: str,
+        user_context: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        prompt = f"""Extract job search intent from this user message.
+
+User message: "{user_message}"
+
+Return ONLY valid JSON:
+{{
+    "intent": "job_search",
+    "query": "job role/skill to search (preserve full role e.g. software engineering internship, not just branch)",
+    "location": "city name or null if not specified",
+    "source": "live" or "dataset" or "both" or null
+}}
+
+Rules:
+- "live", "current", "current openings" → source = "live"
+- "dataset", "historical", "our dataset" → source = "dataset"
+- "compare", "versus", "vs" → source = "both"
+- "do not use the dataset" / "without dataset" / "exclude historical" → source = "live" (NOT dataset)
+- "do not use live" / "without adzuna" → source = "dataset"
+- Preserve the actual job role (e.g. "software engineering internship", not "cse intern")
+- Branch/degree (CSE) is profile context, not the search query unless user asks for it
+- Extract location without prepositions (e.g. "Bangalore" not "in Bangalore")
+- Return ONLY JSON"""
+
+        response = llm_service.generate_response(prompt)
+
+        if '```json' in response:
+            response = response.split('```json')[1].split('```')[0].strip()
+        elif '```' in response:
+            response = response.split('```')[1].split('```')[0].strip()
+
+        return json.loads(response)
+
+    def _validate_search_intent(self, intent: Dict[str, Any]) -> Dict[str, Any]:
+        if intent.get('intent') != 'job_search':
+            raise ValueError(f"Invalid intent: {intent.get('intent')}")
+
+        valid_sources = {'live', 'dataset', 'both', None}
+        source = intent.get('source')
+        if source not in valid_sources:
+            source = None
+
+        location = intent.get('location')
+        if location is not None:
+            if not isinstance(location, str) or not location.strip():
+                location = None
             else:
-                # FALLBACK: Use existing keyword-based methods
-                logger.info("Falling back to keyword-based extraction")
-                query = self._extract_search_query(
-                    user_message,
-                    user_context
-                )
+                location = location.strip()
 
-                # Extract location from user message, fallback to profile
-                message_location = self._extract_location_from_message(
-                    user_message
-                )
+        query = intent.get('query')
+        if query is not None:
+            if not isinstance(query, str) or not query.strip():
+                query = None
+            else:
+                query = query.strip()
 
-                if message_location:
-                    location = message_location
-                    logger.info(
-                        f"Using location from message: {location}"
-                    )
-                else:
-                    location = user_context.get(
-                        'preferences',
-                        {}
-                    ).get('preferred_city')
-                    logger.info(
-                        f"Using location from profile: {location}"
-                    )
-
-                # Detect source preference
-                source_preference = self._detect_source_preference(
-                    user_message
-                )
-
-            # Ensure query is not empty (fallback if LLM returned null)
-            if not query:
-                query = self._extract_search_query(user_message, user_context)
-                logger.info(f"Query was empty, using fallback: {query}")
-
-            search_profile = {
-                **user_context,
-                'preferred_city': location
-            }
-
-            logger.info(
-                f"Job search -> query: {query}, "
-                f"location: {location}, "
-                f"source: {source_preference or 'both'}"
-            )
-
-            job_data = job_retriever.get_relevant_jobs(
-                user_profile=search_profile,
-                query=query,
-                source_preference=source_preference
-            )
-            
-            # DEBUG: Log job_data after retrieval
-            logger.info(f"DEBUG _determine_job_needs - JOB DATA TYPE: {type(job_data)}")
-            logger.info(f"DEBUG _determine_job_needs - JOB DATA: {job_data}")
-            if isinstance(job_data, dict):
-                live_count = len(job_data.get('live_jobs', []))
-                dataset_count = len(job_data.get('dataset_jobs', []))
-                logger.info(f"DEBUG _determine_job_needs - LIVE JOBS COUNT: {live_count}")
-                logger.info(f"DEBUG _determine_job_needs - DATASET JOBS COUNT: {dataset_count}")
-                if live_count > 0:
-                    logger.info(f"DEBUG _determine_job_needs - FIRST LIVE JOB: {job_data['live_jobs'][0]}")
-            
-            return job_data
-
-        return None
+        return {
+            'intent': 'job_search',
+            'query': query,
+            'location': location,
+            'source': source,
+        }
 
     def _extract_search_query(
         self,
         user_message: str,
-        user_context: Dict[str, Any]
+        user_context: Dict[str, Any],
     ) -> str:
+        """Extract meaningful search query from message; profile is fallback only."""
+        message_lower = user_message.lower()
+
+        role_patterns = [
+            r'(remote\s+paid\s+software\s+engineering\s+internships?)',
+            r'(remote\s+software\s+engineering\s+internships?)',
+            r'(software\s+engineering\s+internships?)',
+            r'(backend\s+(?:developer|development|engineer)(?:\s+internships?)?)',
+            r'(frontend\s+(?:developer|development|engineer)(?:\s+internships?)?)',
+            r'(full[\s-]?stack\s+(?:developer|engineer)(?:\s+internships?)?)',
+            r'(python\s+(?:developer|engineer)(?:\s+internships?)?)',
+            r'(react\s+(?:developer|engineer)(?:\s+internships?)?)',
+            r'(software\s+engineer(?:ing)?(?:\s+internships?)?)',
+            r'((?:paid\s+)?(?:remote\s+)?internships?)',
+        ]
+
+        for pattern in role_patterns:
+            match = re.search(pattern, message_lower)
+            if match:
+                return match.group(1).strip()
+
+        cleaned = message_lower
+        noise_phrases = [
+            'find', 'show me', 'search for', 'looking for', 'get me', 'list',
+            'current', 'live', 'historical', 'from our dataset', 'from the dataset',
+            'do not use the dataset', "don't use the dataset", 'job listings only',
+            'openings', 'jobs in', 'jobs at', 'jobs from', 'for a cse student',
+            'please', 'can you', 'could you', 'i want', 'i need',
+        ]
+        for phrase in noise_phrases:
+            cleaned = cleaned.replace(phrase, ' ')
+
+        cleaned = re.sub(
+            r'\b(delhi|bangalore|bengaluru|mumbai|hyderabad|chennai|pune|kolkata|gurgaon|noida)\b',
+            ' ',
+            cleaned,
+        )
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip(' .,!?')
+
+        if len(cleaned) >= 3:
+            return cleaned
 
         career = user_context.get('career', {})
-
-        interested_roles = career.get(
-            'interested_roles',
-            []
-        )
-
+        interested_roles = career.get('interested_roles', [])
         if interested_roles:
             return interested_roles[0]
 
-        skills = user_context.get(
-            'skills',
-            []
-        )
-
+        skills = user_context.get('skills', [])
         if skills:
             return skills[0]
 
-        return "software engineer"
+        return 'software engineer'
 
-    def _detect_source_preference(
-        self,
-        user_message: str
-    ) -> Optional[str]:
-        """
-        Detect if user wants live-only or dataset-only job sources.
-
-        Args:
-            user_message: The user's message
-
-        Returns:
-            'live', 'dataset', or None (for both sources)
-        """
+    def _detect_source_preference(self, user_message: str) -> Optional[str]:
         message_lower = user_message.lower()
 
-        # Live-only keywords
-        live_keywords = [
-            'current', 'live', 'now', 'today', 'currently',
-            'live job', 'live listing', 'live openings', 'currently hiring',
-            'live only', 'current openings', 'current listings'
-        ]
-
-        # Dataset-only keywords
-        dataset_keywords = [
-            'dataset', 'database', 'historical', 'archive',
-            'from our dataset', 'from the dataset', 'from job dataset',
-            'from database', 'historical data', 'archive data'
-        ]
-
-        # Check for comparison keywords (indicates both sources)
-        comparison_keywords = ['compare', 'versus', 'vs', 'against', 'with']
-
-        # Check if both live and dataset keywords are present (comparison request)
-        has_live = any(keyword in message_lower for keyword in live_keywords)
-        has_dataset = any(keyword in message_lower for keyword in dataset_keywords)
-        has_comparison = any(keyword in message_lower for keyword in comparison_keywords)
-
-        if has_live and has_dataset:
-            logger.info("Comparison request detected - using both sources")
-            return None
-
-        if has_live and has_comparison:
-            logger.info("Comparison request detected - using both sources")
-            return None
-
-        # Check for live-only indicators
-        if has_live and not has_dataset:
-            logger.info("Live-only source preference detected")
+        if any(pattern in message_lower for pattern in self.NEGATION_DATASET_PATTERNS):
             return 'live'
 
-        # Check for dataset-only indicators
-        if has_dataset and not has_live:
-            logger.info("Dataset-only source preference detected")
+        if any(pattern in message_lower for pattern in self.NEGATION_LIVE_PATTERNS):
             return 'dataset'
 
-        # Default: both sources
+        has_live = any(keyword in message_lower for keyword in self.LIVE_KEYWORDS)
+        has_dataset = any(keyword in message_lower for keyword in self.DATASET_KEYWORDS)
+        has_comparison = any(keyword in message_lower for keyword in self.COMPARISON_KEYWORDS)
+
+        if has_comparison and (has_live or has_dataset):
+            return 'both'
+
+        if has_live and has_dataset:
+            return 'both'
+
+        if has_live and not has_dataset:
+            return 'live'
+
+        if has_dataset and not has_live:
+            return 'dataset'
+
         return None
 
-    def _extract_location_from_message(
-        self,
-        user_message: str
-    ) -> Optional[str]:
-        """
-        Extract location from user message using pattern matching.
-        Looks for patterns like "in [location]", "at [location]", etc.
-
-        Args:
-            user_message: The user's message
-
-        Returns:
-            Extracted location or None if not found
-        """
-        import re
-
-        # Check if user explicitly wants dataset (not live jobs)
-        dataset_keywords = ['dataset', 'database', 'historical', 'archive']
-        if any(keyword in user_message.lower() for keyword in dataset_keywords):
-            logger.info("Dataset-specific query detected, skipping location extraction")
-            return None
-
-        # Common patterns for location extraction
-        # Pattern: "in [location]", "at [location]", "from [location]"
-        # Also handles "near [location]", "around [location]"
-        # Stop at common prepositions and keywords
+    def _extract_location_from_message(self, user_message: str) -> Optional[str]:
         patterns = [
-            r'\bin\s+([a-zA-Z\s]+?)(?:\s+(?:from|at|in|with|for|and|or|but)|$|,|\.|!|\?)',
-            r'\bat\s+([a-zA-Z\s]+?)(?:\s+(?:from|in|with|for|and|or|but)|$|,|\.|!|\?)',
-            r'\bfrom\s+([a-zA-Z\s]+?)(?:\s+(?:in|at|with|for|and|or|but)|$|,|\.|!|\?)',
-            r'\bnear\s+([a-zA-Z\s]+?)(?:\s+(?:from|at|in|with|for|and|or|but)|$|,|\.|!|\?)',
-            r'\baround\s+([a-zA-Z\s]+?)(?:\s+(?:from|at|in|with|for|and|or|but)|$|,|\.|!|\?)',
+            r'\bin\s+([A-Za-z][A-Za-z\s]{1,30}?)(?:\s+(?:from|with|for|and|or|only|\.|,|!|\?)|$)',
+            r'\bat\s+([A-Za-z][A-Za-z\s]{1,30}?)(?:\s+(?:from|with|for|and|or|only|\.|,|!|\?)|$)',
+            r'\bnear\s+([A-Za-z][A-Za-z\s]{1,30}?)(?:\s+(?:from|with|for|and|or|only|\.|,|!|\?)|$)',
         ]
+
+        excluded_phrases = {
+            'the job dataset', 'job dataset', 'our dataset', 'the database',
+            'live job listings', 'job listings', 'live listings', 'the dataset',
+            'historical data', 'archive data', 'live job', 'current openings',
+        }
 
         for pattern in patterns:
             match = re.search(pattern, user_message, re.IGNORECASE)
-            if match:
-                location = match.group(1).strip()
-                # Clean up the location (remove trailing punctuation, extra spaces)
-                location = re.sub(r'[,.!?]$', '', location).strip()
-                # Capitalize first letter of each word
-                location = ' '.join(word.capitalize() for word in location.split())
+            if not match:
+                continue
 
-                # Filter out common non-location words and phrases
-                excluded_words = [
-                    'the', 'a', 'an', 'our', 'my', 'this', 'that',
-                    'area', 'region', 'place', 'spot', 'location',
-                    'job', 'dataset', 'database', 'historical', 'archive',
-                    'live', 'job listings', 'listings', 'only'
-                ]
-                excluded_phrases = [
-                    'the job dataset', 'job dataset', 'our dataset',
-                    'the database', 'job database', 'our database',
-                    'historical data', 'archive data',
-                    'live job listings', 'job listings', 'live listings'
-                ]
+            location = re.sub(r'[,.!?]$', '', match.group(1).strip())
+            location = ' '.join(word.capitalize() for word in location.split())
+            location_lower = location.lower()
 
-                location_lower = location.lower()
-                if (location_lower not in excluded_words and
-                    location_lower not in [p.lower() for p in excluded_phrases] and
-                    len(location) > 2):
-                    logger.info(f"Extracted location from message: {location}")
-                    return location
+            if location_lower in excluded_phrases or len(location) <= 2:
+                continue
+
+            return location
 
         return None
 
-    def get_conversation_history(
-        self,
-        user
-    ) -> list:
+    def get_conversation_history(self, user) -> list:
+        from apps.ai_chat.serializers import ConversationListSerializer
+        conversations = Conversation.objects.filter(user=user)
+        return ConversationListSerializer(conversations, many=True).data
 
+    def get_conversation_messages(self, user, conversation_id: int) -> Dict[str, Any]:
+        from apps.ai_chat.serializers import ConversationSerializer
+        conversation = Conversation.objects.get(id=conversation_id, user=user)
+        return ConversationSerializer(conversation).data
+
+    def delete_conversation(self, user, conversation_id: int) -> bool:
         try:
-            from apps.ai_chat.serializers import (
-                ConversationListSerializer
-            )
-
-            conversations = Conversation.objects.filter(
-                user=user
-            )
-
-            logger.info(
-                f"Retrieved {conversations.count()} "
-                f"conversations for user: {user.email}"
-            )
-
-            return ConversationListSerializer(
-                conversations,
-                many=True
-            ).data
-
-        except Exception as e:
-            logger.error(
-                f"Error getting conversation history: {str(e)}"
-            )
-            return []
-
-    def get_conversation_messages(
-        self,
-        user,
-        conversation_id: int
-    ) -> Dict[str, Any]:
-
-        try:
-            from apps.ai_chat.serializers import (
-                ConversationSerializer
-            )
-
-            conversation = Conversation.objects.get(
-                id=conversation_id,
-                user=user
-            )
-
-            return ConversationSerializer(
-                conversation
-            ).data
-
-        except Conversation.DoesNotExist:
-            raise
-
-        except Exception as e:
-            logger.error(
-                f"Error getting conversation messages: {str(e)}"
-            )
-            raise
-
-    def delete_conversation(
-        self,
-        user,
-        conversation_id: int
-    ) -> bool:
-
-        try:
-            conversation = Conversation.objects.get(
-                id=conversation_id,
-                user=user
-            )
-
+            conversation = Conversation.objects.get(id=conversation_id, user=user)
             conversation.delete()
-
-            logger.info(
-                f"Deleted conversation {conversation_id}"
-            )
-
             return True
-
         except Conversation.DoesNotExist:
             return False
 
-        except Exception as e:
-            logger.error(
-                f"Error deleting conversation: {str(e)}"
-            )
-            return False
-
-    def delete_all_conversations(
-        self,
-        user
-    ) -> int:
-
-        try:
-            count, _ = Conversation.objects.filter(
-                user=user
-            ).delete()
-
-            logger.info(
-                f"Deleted {count} conversations "
-                f"for user: {user.email}"
-            )
-
-            return count
-
-        except Exception as e:
-            logger.error(
-                f"Error deleting all conversations: {str(e)}"
-            )
-            return 0
+    def delete_all_conversations(self, user) -> int:
+        count, _ = Conversation.objects.filter(user=user).delete()
+        return count
 
 
-# Singleton instance
 chat_service = ChatService()

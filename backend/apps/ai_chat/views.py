@@ -22,8 +22,10 @@ class ChatView(APIView):
         {
             "conversation_id": 1,
             "response": "AI response",
-            "sources": ["Job Dataset"],
-            "suggested_questions": ["question1", "question2"]
+            "sources": ["Live Job API (Adzuna)"],
+            "suggested_questions": ["question1", "question2"],
+            "jobs": [{"title": "...", "company": "...", "source": "live", ...}],
+            "search_intent": {"query": "...", "location": "...", "source": "live"}
         }
         """
         try:
